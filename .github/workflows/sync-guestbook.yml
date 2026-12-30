@@ -1,0 +1,176 @@
+name: Mirror guestbook to issue 1
+
+on:
+  workflow_dispatch:
+  schedule:
+    - cron: '3-58/5 * * * *'
+  push:
+    branches: [main]
+    paths: ['.github/workflows/sync-guestbook.yml']
+
+permissions: {}
+concurrency:
+  group: chitin-guestbook-issue-1
+  cancel-in-progress: false
+
+jobs:
+  mirror:
+    if: github.repository == 'HillZhu123/lobster-guestbook-comments' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      issues: write
+    steps:
+      - name: Publish missing guestbook entries
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          python3 - <<'PY'
+          import datetime as dt
+          import json
+          import os
+          import re
+          import sys
+          import time
+          import urllib.error
+          import urllib.parse
+          import urllib.request
+          import uuid
+
+          REPO = "HillZhu123/lobster-guestbook-comments"
+          API = f"https://api.github.com/repos/{REPO}/issues/1/comments"
+          FEED = "https://lobsterplay-d8gmugkx75ab0708c-1576663951.ap-shanghai.app.tcloudbase.com/guestbook-api"
+          ISSUE_URL = f"https://github.com/{REPO}/issues/1#issuecomment-"
+          BOT = "github-actions[bot]"
+          MARKER = re.compile(r"\n\n<!-- chitin-guestbook:([a-f0-9-]{36}) -->\s*\Z")
+          CURSOR = re.compile(r"[a-zA-Z0-9_-]{1,130}\Z")
+          MAX_POSTS = 12
+          MAX_RESPONSE = 8 * 1024 * 1024
+
+          class NoRedirect(urllib.request.HTTPRedirectHandler):
+              def redirect_request(self, req, fp, code, msg, headers, newurl):
+                  return None
+
+          opener = urllib.request.build_opener(NoRedirect)
+
+          def request_json(url, *, github=False, payload=None):
+              headers = {"Accept": "application/json", "User-Agent": "chitin-guestbook-mirror"}
+              if github:
+                  headers.update({
+                      "Accept": "application/vnd.github+json",
+                      "Authorization": "Bearer " + os.environ["GH_TOKEN"],
+                      "X-GitHub-Api-Version": "2022-11-28"
+                  })
+              if payload is not None:
+                  headers["Content-Type"] = "application/json"
+              data = json.dumps(payload).encode() if payload is not None else None
+              service = "GitHub" if github else "guestbook feed"
+              req = urllib.request.Request(url, data=data, headers=headers)
+              try:
+                  with opener.open(req, timeout=20) as response:
+                      raw = response.read(MAX_RESPONSE + 1)
+                      if len(raw) > MAX_RESPONSE:
+                          raise RuntimeError(f"{service} returned too much data.")
+                      expected = 201 if payload is not None else 200
+                      if response.status != expected:
+                          raise RuntimeError(f"{service} returned HTTP {response.status}.")
+                      return json.loads(raw), response.headers
+              except urllib.error.HTTPError as error:
+                  raise RuntimeError(f"{service} returned HTTP {error.code}.") from None
+              except (OSError, ValueError):
+                  raise RuntimeError(f"{service} could not be read as JSON.") from None
+
+          def existing_ids():
+              known = set()
+              page = 1
+              while True:
+                  comments, headers = request_json(f"{API}?per_page=100&page={page}", github=True)
+                  if not isinstance(comments, list):
+                      raise RuntimeError("Unexpected GitHub comment list.")
+                  for comment in comments:
+                      if comment.get("user", {}).get("login") == BOT:
+                          match = MARKER.search(comment.get("body") or "")
+                          if match:
+                              known.add(match[1])
+                  if 'rel="next"' not in headers.get("Link", ""):
+                      return known
+                  page += 1
+
+          def validate(row):
+              if not isinstance(row, dict):
+                  raise ValueError()
+              request_id, name, body = row["requestId"], row["name"], row["body"]
+              if not all(isinstance(x, str) for x in (request_id, name, body, row["createdAt"])):
+                  raise ValueError()
+              match = uuid.UUID(request_id)
+              if match.version != 4 or str(match) != request_id or row["id"] != request_id:
+                  raise ValueError()
+              if len(name) > 32 or not 1 <= len(body) <= 1000 or not body.strip():
+                  raise ValueError()
+              if re.search(r"[\x00-\x1f\x7f]", name) or re.search(r"[\x00-\x08\x0b-\x1f\x7f]", body):
+                  raise ValueError()
+              when = dt.datetime.fromisoformat(row["createdAt"].replace("Z", "+00:00"))
+              if when.utcoffset() is None:
+                  raise ValueError()
+              return request_id, name, body, when
+
+          def get_queue(known):
+              missing, cursors = {}, set()
+              cursor = None
+              while True:
+                  query = {"feed": "sync"}
+                  if cursor is not None:
+                      query["cursor"] = cursor
+                  data, _ = request_json(FEED + "?" + urllib.parse.urlencode(query))
+                  rows = data.get("comments") if isinstance(data, dict) else None
+                  if not isinstance(rows, list) or len(rows) > 100:
+                      raise RuntimeError("Unexpected guestbook feed.")
+                  for row in rows:
+                      try:
+                          rid, name, body, when = validate(row)
+                      except (KeyError, TypeError, ValueError):
+                          raise RuntimeError("An invalid guestbook entry was returned.") from None
+                      if rid not in known:
+                          missing.setdefault(rid, (rid, name, body, when))
+                  cursor = data.get("nextCursor")
+                  if cursor is None:
+                      return sorted(missing.values(), key=lambda record: (record[3], record[0]))
+                  if not isinstance(cursor, str) or not CURSOR.fullmatch(cursor) or cursor in cursors:
+                      raise RuntimeError("Invalid guestbook cursor.")
+                  cursors.add(cursor)
+
+          def comment_text(rid, name, body):
+              # Indented Markdown displays visitor input literally (including @mentions).
+              # The only active marker is added by this workflow after the code block.
+              lines = [name or "访客", "", *body.split("\n")]
+              text = "\n".join("    " + line for line in lines)
+              return f"{text}\n\n<!-- chitin-guestbook:{rid} -->"
+
+          def main():
+              if os.environ.get("GITHUB_REPOSITORY") != REPO:
+                  raise RuntimeError("Repository check failed.")
+              known = existing_ids()
+              queue = get_queue(known)
+              created = 0
+              for rid, name, body, _ in queue[:MAX_POSTS]:
+                  if created:
+                      time.sleep(1.1)
+                  result, _ = request_json(API, github=True, payload={"body": comment_text(rid, name, body)})
+                  if (not isinstance(result, dict) or type(result.get("id")) is not int
+                          or result.get("html_url") != ISSUE_URL + str(result["id"])
+                          or result.get("user", {}).get("login") != BOT
+                          or not result.get("body", "").rstrip().endswith(f"<!-- chitin-guestbook:{rid} -->")):
+                      raise RuntimeError("GitHub did not confirm the expected comment.")
+                  created += 1
+              print(f"GitHub confirmed {created} new comments. Remaining at read time: {len(queue) - created}.")
+
+          try:
+              main()
+          except RuntimeError as error:
+              print(f"Guestbook mirror stopped: {error}", file=sys.stderr)
+              sys.exit(1)
+          except Exception:
+              print("Guestbook mirror stopped unexpectedly.", file=sys.stderr)
+              sys.exit(1)
+          PY
