@@ -2,6 +2,8 @@ name: Mirror guestbook to issue 1
 
 on:
   workflow_dispatch:
+  issue_comment:
+    types: [deleted]
   schedule:
     - cron: '3-58/5 * * * *'
   push:
@@ -15,7 +17,10 @@ concurrency:
 
 jobs:
   mirror:
-    if: github.repository == 'HillZhu123/lobster-guestbook-comments' && github.ref == 'refs/heads/main'
+    if: >-
+      github.repository == 'HillZhu123/lobster-guestbook-comments' &&
+      github.ref == 'refs/heads/main' &&
+      (github.event_name != 'issue_comment' || github.event.issue.number == 1)
     runs-on: ubuntu-latest
     timeout-minutes: 5
     permissions:
@@ -82,7 +87,7 @@ jobs:
                   raise RuntimeError(f"{service} could not be read as JSON.") from None
 
           def existing_ids():
-              known = set()
+              known = {}
               page = 1
               while True:
                   comments, headers = request_json(f"{API}?per_page=100&page={page}", github=True)
@@ -92,7 +97,7 @@ jobs:
                       if comment.get("user", {}).get("login") == BOT:
                           match = MARKER.search(comment.get("body") or "")
                           if match:
-                              known.add(match[1])
+                              known[match[1]] = comment['id']
                   if 'rel="next"' not in headers.get("Link", ""):
                       return known
                   page += 1
@@ -113,13 +118,21 @@ jobs:
               when = dt.datetime.fromisoformat(row["createdAt"].replace("Z", "+00:00"))
               if when.utcoffset() is None:
                   raise ValueError()
-              return request_id, name, body, when
+              parent = row.get("parent")
+              if parent is not None:
+                  if not isinstance(parent, dict) or parent.get("id") != row.get("replyTo"):
+                      raise ValueError()
+                  if not isinstance(parent.get("name"), str) or len(parent["name"]) > 64:
+                      raise ValueError()
+              return request_id, name, body, when, parent, row.get("replyTo")
 
-          def get_queue(known):
+          def get_queue(known, confirm=False):
               missing, cursors = {}, set()
               cursor = None
               while True:
                   query = {"feed": "sync"}
+                  if confirm:
+                      query["confirm"] = "1"
                   if cursor is not None:
                       query["cursor"] = cursor
                   data, _ = request_json(FEED + "?" + urllib.parse.urlencode(query))
@@ -128,11 +141,12 @@ jobs:
                       raise RuntimeError("Unexpected guestbook feed.")
                   for row in rows:
                       try:
-                          rid, name, body, when = validate(row)
+                          record = validate(row)
+                          rid = record[0]
                       except (KeyError, TypeError, ValueError):
                           raise RuntimeError("An invalid guestbook entry was returned.") from None
                       if rid not in known:
-                          missing.setdefault(rid, (rid, name, body, when))
+                          missing.setdefault(rid, record)
                   cursor = data.get("nextCursor")
                   if cursor is None:
                       return sorted(missing.values(), key=lambda record: (record[3], record[0]))
@@ -140,11 +154,20 @@ jobs:
                       raise RuntimeError("Invalid guestbook cursor.")
                   cursors.add(cursor)
 
-          def comment_text(rid, name, body):
+          def comment_text(rid, name, body, parent, reply_to, known):
               # Indented Markdown displays visitor input literally (including @mentions).
               # The only active marker is added by this workflow after the code block.
-              lines = [name or "访客", "", *body.split("\n")]
+              lines = [name or "访客", ""]
+              if parent:
+                  target = " ".join(parent["name"].split()) or "访客"
+                  lines.append(f"Reply {target}：")
+              elif reply_to:
+                  lines.append("回复已删除的留言：")
+              lines.extend(body.split("\n"))
               text = "\n".join("    " + line for line in lines)
+              parent_id = parent and (parent.get("githubId") or known.get(reply_to))
+              if type(parent_id) is int and parent_id > 0:
+                  text += f"\n\n[查看原留言]({ISSUE_URL}{parent_id})"
               return f"{text}\n\n<!-- chitin-guestbook:{rid} -->"
 
           def main():
@@ -153,16 +176,28 @@ jobs:
               known = existing_ids()
               queue = get_queue(known)
               created = 0
-              for rid, name, body, _ in queue[:MAX_POSTS]:
+              for rid, name, body, _, parent, reply_to in queue[:MAX_POSTS]:
                   if created:
                       time.sleep(1.1)
-                  result, _ = request_json(API, github=True, payload={"body": comment_text(rid, name, body)})
+                  text = comment_text(rid, name, body, parent, reply_to, known)
+                  result, _ = request_json(API, github=True, payload={"body": text})
                   if (not isinstance(result, dict) or type(result.get("id")) is not int
                           or result.get("html_url") != ISSUE_URL + str(result["id"])
                           or result.get("user", {}).get("login") != BOT
                           or not result.get("body", "").rstrip().endswith(f"<!-- chitin-guestbook:{rid} -->")):
                       raise RuntimeError("GitHub did not confirm the expected comment.")
+                  known[rid] = result["id"]
                   created += 1
+              # The backend verifies GitHub independently before recording receipts.
+              # It never accepts delivery IDs supplied by a public caller.
+              if created:
+                  for delay in (9, 18, 66):
+                      time.sleep(delay)
+                      outstanding = get_queue({}, confirm=True)
+                      if not any(row[0] in known for row in outstanding):
+                          break
+                  else:
+                      raise RuntimeError("CloudBase has not confirmed the GitHub receipts yet.")
               print(f"GitHub confirmed {created} new comments. Remaining at read time: {len(queue) - created}.")
 
           try:
